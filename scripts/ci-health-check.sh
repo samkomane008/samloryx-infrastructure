@@ -7,6 +7,15 @@
 # channel: created on the first alert, commented when the alert set changes,
 # and closed automatically once everything is healthy again.
 #
+# A planned pause is not a fault. Work that needs the laptop's memory (the video
+# engine's voice, for one) may suspend the CI machine while no job is running.
+# It writes "<epoch seconds until> <reason>" to the planned-pause file and
+# empties the file when it has started the machine again. While that time is in
+# the future, and no more than CI_PLANNED_PAUSE_MAX_H away, a machine that is
+# not running, its offline runners and the runs queued behind it are reported
+# as expected. An empty, unreadable, expired or far-future file changes
+# nothing, and neither does the file while the machine is running.
+#
 # Usage: bash scripts/ci-health-check.sh [--notify] [--quiet]
 # Exit: 0 healthy · 1 at least one alert · 2 missing tooling.
 set -uo pipefail
@@ -24,6 +33,8 @@ STUCK_MAX_H="${CI_STUCK_MAX_H:-3}"
 DISK_MAX_PCT="${CI_DISK_MAX_PCT:-85}"
 MEM_MIN_MB="${CI_MEM_MIN_MB:-250}"
 STATE_DIR="${CI_HEALTH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/samloryx-ci-health}"
+PAUSE_FILE="${CI_PLANNED_PAUSE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/samloryx-ci/planned-pause}"
+PLANNED_PAUSE_MAX_H="${CI_PLANNED_PAUSE_MAX_H:-4}"
 
 notify=0
 quiet=0
@@ -41,10 +52,28 @@ alerts=()
 alert() { alerts+=("$1"); [[ $quiet -eq 1 ]] || echo "ALERT $1"; }
 ok() { [[ $quiet -eq 1 ]] || echo "ok    $1"; }
 
+# --- planned pause -------------------------------------------------------------
+planned_note=""
+if [[ -s "$PAUSE_FILE" ]]; then
+  p_until=""; p_why=""
+  read -r p_until p_why < "$PAUSE_FILE" || true
+  now_s="$(date +%s)"
+  if [[ "$p_until" =~ ^[0-9]{1,12}$ ]] && (( p_until > now_s )) \
+     && (( p_until - now_s <= PLANNED_PAUSE_MAX_H * 3600 )); then
+    planned_note="paused on purpose until $(date -d "@$p_until" '+%H:%M'): ${p_why:-no reason given}"
+  fi
+fi
+vm_paused=0
+
 # --- VM ----------------------------------------------------------------------
 vm_state="$(multipass info "$VM" --format csv 2>/dev/null | awk -F, 'NR==2 {print $2}')"
 if [[ "$vm_state" != "RUNNING" && "$vm_state" != "Running" ]]; then
-  alert "vm: $VM is ${vm_state:-unreachable}, so every self-hosted job is queued"
+  if [[ -n "$vm_state" && -n "$planned_note" ]]; then
+    vm_paused=1
+    ok "vm: $VM is $vm_state, $planned_note"
+  else
+    alert "vm: $VM is ${vm_state:-unreachable}, so every self-hosted job is queued"
+  fi
 else
   ok "vm: $VM running"
 
@@ -97,7 +126,13 @@ for name in $REPOS; do
   else
     while read -r rname rstatus; do
       [[ -n "${rname:-}" ]] || continue
-      [[ "$rstatus" == online ]] && ok "github: $rname online" || alert "github: $rname is $rstatus"
+      if [[ "$rstatus" == online ]]; then
+        ok "github: $rname online"
+      elif [[ $vm_paused -eq 1 ]]; then
+        ok "github: $rname is $rstatus while the machine is paused on purpose"
+      else
+        alert "github: $rname is $rstatus"
+      fi
     done <<< "$runners"
   fi
 
@@ -111,6 +146,8 @@ for name in $REPOS; do
     age_min=$(( (now - $(date -u -d "$created" +%s)) / 60 ))
     if (( age_min >= QUEUE_ORPHAN_MIN )); then
       ok "orphan: $name run $id ($wname) queued ${age_min}m and cannot be cancelled; see docs/ROLLOUT.md"
+    elif (( age_min >= QUEUE_MAX_MIN )) && [[ $vm_paused -eq 1 ]]; then
+      ok "queue: $name run $id ($wname) queued ${age_min}m while the machine is paused on purpose"
     elif (( age_min >= QUEUE_MAX_MIN )); then
       alert "queue: $name run $id ($wname) queued ${age_min}m, limit ${QUEUE_MAX_MIN}m"
     fi
@@ -150,7 +187,7 @@ if [[ $notify -eq 1 ]]; then
     issue="$(gh issue list -R "$REPO" --state open --label ci-health --json number --jq '.[0].number // empty' 2>/dev/null)"
     if [[ -n "$issue" ]]; then
       gh issue comment "$issue" -R "$REPO" --body "<!-- ci-health -->
-Recovered at $stamp from $host: every listener is active and enabled, all runner registrations are online and no run exceeds its queue or runtime limit. Closing." >/dev/null
+$( [[ $vm_paused -eq 1 ]] && echo "No alert at $stamp from $host: the CI machine is $planned_note. Closing." || echo "Recovered at $stamp from $host: every listener is active and enabled, all runner registrations are online and no run exceeds its queue or runtime limit. Closing." )" >/dev/null
       gh issue close "$issue" -R "$REPO" --reason completed >/dev/null
     fi
     printf '%s' "$fingerprint" > "$STATE_DIR/last-fingerprint"

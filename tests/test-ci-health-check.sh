@@ -14,6 +14,7 @@ cat > "$DIR/bin/multipass" <<'MOCK'
 set -euo pipefail
 case "$*" in
   "info "*--format*csv*)
+    [[ "${MOCK_VM_UNREACHABLE:-0}" != 1 ]] || exit 17
     echo "Name,State,IPv4"
     echo "samloryx-ci,${MOCK_VM_STATE:-RUNNING},10.97.0.42"
     ;;
@@ -100,6 +101,38 @@ run running-api-unavailable fail MOCK_RUNNING_ERROR=1
 run jobs-api-unavailable fail MOCK_RUNNING="43636060857 ci-gate" MOCK_JOBS_ERROR=1
 run disk-metric-unavailable fail MOCK_DISK_ERROR=1
 run memory-metric-unavailable fail MOCK_MEM_ERROR=1
+
+# A planned pause: a fresh marker excuses a machine that is not running, its
+# offline runners and the runs queued behind it, and nothing else.
+pause="$DIR/planned-pause"
+runners_off="$(printf '%s\n' "$runners_all" | sed 's/ online$/ offline/')"
+echo "$(( $(date +%s) + 3600 )) the video engine is voicing an episode" > "$pause"
+run planned-pause pass MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause" \
+  MOCK_RUNNERS="$runners_off" MOCK_QUEUED="43095570489 $queued_old ci-gate"
+env MOCK_LISTENERS="$listeners_all" MOCK_RUNNERS="$runners_off" MOCK_VM_STATE=Suspended \
+  CI_PLANNED_PAUSE_FILE="$pause" bash "$SCRIPT" > "$DIR/planned" 2>&1 \
+  || { echo "FAIL planned-pause: not healthy"; cat "$DIR/planned"; exit 1; }
+grep -q "paused on purpose until .*: the video engine is voicing an episode" "$DIR/planned" \
+  || { echo "FAIL planned-pause: the reason is not reported"; cat "$DIR/planned"; exit 1; }
+echo "PASS planned-pause says why"
+# The marker excuses nothing while the machine is running.
+run planned-pause-machine-running fail CI_PLANNED_PAUSE_FILE="$pause" MOCK_QUEUED="43095570489 $queued_old ci-gate"
+run planned-pause-runner-offline-while-running fail CI_PLANNED_PAUSE_FILE="$pause" MOCK_RUNNERS="$runners_off"
+# A stuck job is still a stuck job during a pause.
+run planned-pause-stuck-job fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause" \
+  MOCK_RUNNING="43636060857 ci-gate" MOCK_JOB_STARTED="$stuck_start"
+# Markers that must change nothing: expired, too far ahead, empty, not a time, missing, unreachable machine.
+echo "$(( $(date +%s) - 60 )) left over from last night" > "$pause"
+run planned-pause-expired fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause"
+echo "$(( $(date +%s) + 10 * 3600 )) all day" > "$pause"
+run planned-pause-too-long fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause"
+: > "$pause"
+run planned-pause-empty fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause"
+echo "soon please" > "$pause"
+run planned-pause-not-a-time fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$pause"
+run planned-pause-no-file fail MOCK_VM_STATE=Suspended CI_PLANNED_PAUSE_FILE="$DIR/no-such-file"
+echo "$(( $(date +%s) + 3600 )) the video engine is voicing an episode" > "$pause"
+run planned-pause-machine-unreachable fail MOCK_VM_UNREACHABLE=1 CI_PLANNED_PAUSE_FILE="$pause"
 
 # Notification path: one alert opens an issue, an unchanged alert set does not
 # comment again, and recovery closes the issue.

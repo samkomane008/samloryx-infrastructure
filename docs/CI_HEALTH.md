@@ -71,6 +71,35 @@ CI_MEM_MIN_MB=999999 bash scripts/ci-health-check.sh --notify   # force one aler
 bash scripts/ci-health-check.sh --notify --quiet                # record recovery and close
 ```
 
+## A planned pause is not an alert (2 Dec 2026)
+
+Some work on the owner's laptop needs more memory than is free while the CI
+machine runs. The video engine's voice is the first: it waits until no job is
+running, suspends the machine, speaks an episode and starts the machine again.
+Without a signal the watchdog would open an issue every night for that hour.
+
+The job that pauses the machine writes one line to
+`~/.local/state/samloryx-ci/planned-pause` (override: `CI_PLANNED_PAUSE_FILE`):
+
+```
+<epoch seconds until> <reason in words>
+```
+
+and empties the file when the machine is running again. While that time is in
+the future and no more than `CI_PLANNED_PAUSE_MAX_H` hours away (default 4):
+
+- a machine that is suspended or stopped is reported as paused on purpose,
+  with the reason and the time,
+- its runners being offline, and runs queued past the limit behind it, are
+  reported as expected.
+
+Everything else alerts as before. The file changes nothing while the machine
+is running, when it is empty, expired, too far ahead or not a time, when the
+machine cannot be reached at all, or for a job that has been running too long.
+So a pause that outlives its own time becomes an alert on the next cycle.
+
+`tests/test-ci-health-check.sh` holds these cases.
+
 ## Limits, stated plainly
 
 - **The watchdog runs on the same laptop that hosts the VM.** If the laptop is off, suspended or
